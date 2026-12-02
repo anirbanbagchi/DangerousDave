@@ -14,6 +14,7 @@ import codecs
 import datetime
 import fcntl
 import fnmatch
+import glob
 import importlib.util
 import json
 import logging
@@ -23,6 +24,7 @@ import re
 import shlex
 import shutil
 import signal
+import site
 import subprocess
 import sys
 import sysconfig
@@ -34,7 +36,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 
 HOME = Path.home()
 LOG_PATH = HOME / ".pakman.log"
@@ -47,6 +49,17 @@ MAX_ROLLBACKS = 5
 MAX_HISTORY = 500           # history records retained in the JSONL file
 LOG_MAX_BYTES = 2 * 1024 * 1024
 LOG_BACKUPS = 3
+
+# Where other interpreters are looked for. Never PATH: anything can put a
+# directory there, and whatever is found gets run.
+INTERPRETER_GLOBS = [
+    "/Library/Frameworks/Python.framework/Versions/3.*/bin/python3",
+    "/opt/homebrew/bin/python3.[0-9]*",
+    "/usr/local/bin/python3.[0-9]*",
+    "~/.pyenv/versions/*/bin/python3",
+    "~/.local/share/uv/python/*/bin/python3",
+]
+PROBE_TIMEOUT = 15          # seconds an interpreter gets to describe itself
 
 # PEP 508 project name rules — reject anything else before it reaches pip.
 VALID_PKG = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
@@ -360,6 +373,11 @@ class UI:
     def note(self, text: str) -> None:
         self.out(f"  {self.c(text, GREY)}")
 
+    def command(self, text: str) -> None:
+        """A note carrying a command to copy. Never clipped: half is no use."""
+        if not self.quiet:
+            self._raw(f"  {self.c(text, GREY)}\n")
+
     def ok(self, text: str) -> None:
         self.out(f"  {self.c(self.g['ok'], GREEN)} {text}")
 
@@ -631,12 +649,29 @@ class Ctx:
         self.args = args
         self.env = env
         self.uv = uv
-        self.python = sys.executable
+        self.aim(running_python(), chosen=False)
+
+    def aim(self, target: Interp, chosen: bool = True) -> None:
+        """Point every later command at `target`."""
+        self.target = target
+        self.chosen = chosen        # picked by --python or at the prompt
+        self.python = target.path
         # A uv-created venv has no pip at all, so uv has to do everything there.
-        self.has_pip = importlib.util.find_spec("pip") is not None
-        # uv is used for the outdated check whenever it is present; it drives
-        # the installs only when --uv asks for it, or when there is no pip.
-        self.use_uv_install = bool(uv and (getattr(args, "uv", False) or not self.has_pip))
+        self.has_pip = target.has_pip
+        self.trust_uv = True        # until uv_sees_everything() says otherwise
+
+    # uv is used for the outdated check whenever it can be; it drives the
+    # installs only when --uv asks for it, or when there is no pip.
+    @property
+    def use_uv_query(self) -> bool:
+        # `uv pip list` has no way to ask for pre-releases, so --pre needs pip.
+        return bool(self.uv and (not self.has_pip
+                                 or self.trust_uv and not self.args.pre))
+
+    @property
+    def use_uv_install(self) -> bool:
+        return bool(self.uv and (not self.has_pip
+                                 or self.trust_uv and getattr(self.args, "uv", False)))
 
     def pip_cmd(self, *parts: str) -> list[str]:
         return [self.python, "-m", "pip", *parts]
@@ -650,8 +685,10 @@ class Ctx:
         return self.pip_cmd(*parts) if self.has_pip else self.uv_cmd(*parts)
 
     def undo_hint(self, rollback: Path) -> str:
-        tool = "pip" if self.has_pip else "uv pip"
-        return f"undo with: {tool} install -r {rollback}"
+        # `pip` on PATH need not belong to the interpreter that was upgraded.
+        tool = [self.python, "-m", "pip", "install"] if self.has_pip else [
+            "uv", "pip", "install", "--python", self.python]
+        return f"undo with: {shlex.join([*tool, '-r', str(rollback)])}"
 
 
 # Every running child, so a signal can stop them all. Each one leads its own
@@ -797,8 +834,208 @@ def run(ctx: Ctx, cmd: list[str], *, timeout: float | None = None,
 
 
 # --------------------------------------------------------------------------
-# Interpreter environment checks
+# Interpreters
 # --------------------------------------------------------------------------
+
+class Interp:
+    """One Python interpreter and what there is to know before touching it."""
+
+    __slots__ = ("path", "version", "venv", "managed", "has_pip", "has_pip_audit",
+                 "packages", "ref")
+
+    def __init__(self, path: str, version: str, *, venv: bool, managed: str,
+                 has_pip: bool, has_pip_audit: bool, packages: int):
+        self.path = path
+        self.version = version              # "3.14.2"
+        self.venv = venv
+        self.managed = managed              # PEP 668 marker path, or ""
+        self.has_pip = has_pip
+        self.has_pip_audit = has_pip_audit
+        self.packages = packages
+        self.ref = path                     # what --python needs to select it
+
+    @property
+    def label(self) -> str:
+        return f"Python {'.'.join(self.version.split('.')[:2])}"
+
+    @property
+    def size(self) -> str:
+        return f"{self.packages} package{'' if self.packages == 1 else 's'}"
+
+
+def running_python() -> Interp:
+    """The interpreter PakMan itself is running on."""
+    venv = in_virtualenv()
+    return Interp(
+        sys.executable, "%d.%d.%d" % sys.version_info[:3], venv=venv,
+        managed="" if venv else str(externally_managed() or ""),
+        has_pip=importlib.util.find_spec("pip") is not None,
+        has_pip_audit=importlib.util.find_spec("pip_audit") is not None,
+        packages=count_distributions(venv),
+    )
+
+
+def count_distributions(venv: bool) -> int:
+    """Distinct distributions the running interpreter can import.
+
+    Counted by metadata directory, as PROBE_SCRIPT does, so that the two can be
+    compared: one damaged install must not make an interpreter unreadable.
+    """
+    dirs = [d for d in sys.path if d]
+    user = site.getusersitepackages() or ""
+    if not venv and os.path.isdir(user):
+        dirs.append(user)
+    return len({
+        normalize_name(os.path.splitext(os.path.basename(info))[0].split("-")[0])
+        for d in dirs for kind in ("dist", "egg")
+        for info in glob.glob(os.path.join(glob.escape(d), f"[A-Za-z0-9]*.{kind}-info"))
+    })
+
+
+# Run as `python -I -c`, so it has to work on 3.9, and stay on one line to fit
+# in one AUDIT line. -I hides the user site, so that is added back by hand.
+PROBE_SCRIPT = "; ".join((
+    "import glob, importlib.util, json, os, re, site, sys, sysconfig",
+    "venv = sys.prefix != sys.base_prefix",
+    "user = site.getusersitepackages() or ''",
+    "sys.path += [user] if os.path.isdir(user) and not venv else []",
+    "marker = os.path.join(sysconfig.get_path('stdlib') or '', 'EXTERNALLY-MANAGED')",
+    "names = {re.sub('[-_.]+', '-', os.path.splitext(os.path.basename(i))[0].split('-')[0]).lower()"
+    " for d in sys.path if d for k in ('dist', 'egg')"
+    " for i in glob.glob(os.path.join(glob.escape(d), '[A-Za-z0-9]*.' + k + '-info'))}",
+    "print(json.dumps({'version': '%d.%d.%d' % sys.version_info[:3], 'venv': venv,"
+    " 'managed': marker if not venv and os.path.exists(marker) else '',"
+    " 'pip': importlib.util.find_spec('pip') is not None,"
+    " 'pip_audit': importlib.util.find_spec('pip_audit') is not None,"
+    " 'packages': len(names)}))",
+))
+
+
+def probe_python(ctx: Ctx, path: str) -> Interp | None:
+    """Ask the interpreter at `path` about itself. None if it is not a working
+    Python. -I: without it, a json.py in the current directory would be run."""
+    res = run(ctx, [path, "-I", "-c", PROBE_SCRIPT], timeout=PROBE_TIMEOUT)
+    lines = res.out.split("\n") if res.ok else []
+    try:
+        # A sitecustomize can print things of its own first.
+        data = json.loads(next(line for line in reversed(lines) if line.strip()))
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", data["version"]):
+            return None
+        return Interp(path, data["version"], venv=bool(data["venv"]),
+                      managed=str(data["managed"]), has_pip=bool(data["pip"]),
+                      has_pip_audit=bool(data["pip_audit"]), packages=int(data["packages"]))
+    except (StopIteration, ValueError, KeyError, TypeError):
+        return None
+
+
+def interpreter_paths() -> list[str]:
+    """Every interpreter matching INTERPRETER_GLOBS, each real file once."""
+    paths: dict[str, str] = {}
+    for pattern in INTERPRETER_GLOBS:
+        for path in sorted(glob.glob(os.path.expanduser(pattern))):
+            name = os.path.basename(path)
+            if "config" in name or name.endswith("-intel64"):
+                continue
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                paths.setdefault(os.path.realpath(path), path)
+    return list(paths.values())
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def discover_pythons(ctx: Ctx) -> list[Interp]:
+    """The working interpreters on this machine, newest version first."""
+    paths = interpreter_paths()
+    if not paths:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(paths)),
+                            thread_name_prefix="pm-probe") as pool:
+        found = [i for i in pool.map(lambda path: probe_python(ctx, path), paths) if i]
+    found.sort(key=lambda i: version_key(i.version), reverse=True)
+    for interp in found:
+        short = interp.label.split()[-1]
+        if pick_python(found, short) is interp:
+            interp.ref = short
+    return found
+
+
+def pick_python(found: list[Interp], version: str) -> Interp | None:
+    """The interpreter `--python VERSION` means: one pip may install into, if any."""
+    want = version_key(version)
+    matches = [i for i in found if version_key(i.version)[:len(want)] == want]
+    return next((i for i in matches if not i.managed), matches[0] if matches else None)
+
+
+def resolve_python(ctx: Ctx, target: str) -> Interp | None:
+    """Turn --python's value into an interpreter, or say why it cannot be one."""
+    if re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", target):
+        found = discover_pythons(ctx)
+        interp = pick_python(found, target)
+        if interp is None:
+            have = ", ".join(i.version for i in found) or "none"
+            problem = f"no Python {target} found (available: {have})"
+    else:
+        # Never resolved through symlinks: a venv's python is one, and following
+        # it would silently target the interpreter the venv was made from.
+        path = os.path.abspath(os.path.expanduser(target))
+        if os.path.isdir(path):
+            path = os.path.join(path, "bin", "python")
+        interp = None
+        if not target or not os.path.isfile(path):
+            problem = f"no interpreter at {path if target else repr(target)}"
+        elif not os.access(path, os.X_OK):
+            problem = f"not executable: {path}"
+        else:
+            interp = probe_python(ctx, path)
+            problem = f"not a working Python: {path}"
+    if interp is None:
+        ctx.ui.error(f"--python: {problem}")
+        log(f"FATAL: --python {target}: {problem}")
+    return interp
+
+
+def same_python(ctx: Ctx, interp: Interp) -> bool:
+    """Whether `interp` is the current target. A venv's python is a symlink to
+    its base, so for a venv only the path itself counts."""
+    if interp.path == ctx.python:
+        return True
+    if ctx.target.venv or interp.venv:
+        return False
+    return os.path.realpath(interp.path) == os.path.realpath(ctx.python)
+
+
+def better_pythons(ctx: Ctx) -> list[Interp]:
+    """Interpreters PakMan could upgrade that hold more than the current target."""
+    return [i for i in discover_pythons(ctx)
+            if i.packages > ctx.target.packages and not i.managed
+            and (i.has_pip or ctx.uv) and not same_python(ctx, i)]
+
+
+def show_pythons(ctx: Ctx) -> int:
+    ui, found = ctx.ui, discover_pythons(ctx)
+    current = next((i for i in found if i.path == ctx.python),
+                   next((i for i in found if same_python(ctx, i)), None))
+    if current is None:
+        current = ctx.target
+        found.insert(0, current)
+    rows = []
+    for interp in found:
+        if interp is current:
+            status = ui.c("current", GREEN)
+        elif interp.managed:
+            status = ui.c("externally managed", YELLOW)
+        else:
+            status = "" if interp.has_pip else ui.c("no pip", YELLOW)
+        rows.append([ui.c(interp.version, BOLD), str(interp.packages), status,
+                     ui.c(interp.path, GREY)])
+    ui.blank()
+    ui.step("search", f"{len(rows)} Python interpreter(s)", BLUE)
+    ui.table(["Version", "Packages", "Status", "Path"], rows, aligns="<><<")
+    ui.note("check one with: --python VERSION (or --python PATH)")
+    return EXIT_OK
+
 
 def in_virtualenv() -> bool:
     return sys.prefix != sys.base_prefix
@@ -818,20 +1055,28 @@ def externally_managed() -> Path | None:
     return marker if marker.exists() else None
 
 
-def check_environment(ui: UI, require_venv: bool) -> bool:
+def check_environment(ctx: Ctx) -> bool:
     """Report on the interpreter being modified. Returns False to refuse the run."""
-    if in_virtualenv():
+    ui = ctx.ui
+    if not ctx.has_pip and not ctx.uv:
+        ui.error(f"Neither pip nor uv is available for {ctx.python}. "
+                 f"Install pip with: {ctx.python} -m ensurepip")
+        log("FATAL: neither pip nor uv available.")
+        return False
+    if not ctx.has_pip:
+        ui.note("this environment has no pip; using uv for everything")
+    if ctx.target.venv:
         return True
-    if require_venv:
+    if ctx.args.require_venv:
         ui.error("Not in a virtual environment and --require-venv is set. "
                  "Refusing to touch global packages.")
         log("Refused: --require-venv outside a virtualenv.")
         return False
     ui.warn("Not running in a virtual environment.")
     ui.note("upgrading global packages can break system tools")
-    ui.note(f"interpreter: {sys.executable}")
-    marker = externally_managed()
-    if marker is not None:
+    ui.note(f"interpreter: {ctx.python}")
+    marker = ctx.target.managed
+    if marker:
         ui.warn("This interpreter is marked externally managed (PEP 668).")
         ui.note(f"marker: {marker}")
         ui.note("pip will refuse to install here without --break-system-packages;"
@@ -904,7 +1149,7 @@ CONFIG_SCHEMA: dict[str, type] = {
     "require_venv": bool, "audit": bool, "no_uv": bool, "uv": bool,
     "no_rollback": bool, "no_batch": bool, "no_prefetch": bool, "notify": bool, "jobs": int,
     "retries": int, "timeout": int, "log_json": bool, "color": str,
-    "ascii": bool, "export": str,
+    "ascii": bool, "export": str, "python": str,
 }
 
 
@@ -979,13 +1224,53 @@ def parse_outdated(payload: str) -> tuple[list[Pkg], str]:
     return [p for p in pkgs if p.name], ""
 
 
+def parse_listing(res: Res) -> dict[str, str] | None:
+    """Normalized name -> version from a `list --format=json`, or None if unreadable."""
+    if not res.ok:
+        return None
+    try:
+        data = json.loads(res.out)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return {normalize_name(str(item.get("name", ""))): str(item.get("version", ""))
+            for item in data if isinstance(item, dict)}
+
+
+def uv_sees_everything(ctx: Ctx) -> bool:
+    """Whether uv lists every package pip does. Says so when it does not.
+
+    uv reads only an interpreter's own site-packages. Packages in the user site,
+    or in the extra directories Apple's Python has, are invisible to it, and an
+    outdated list without them reads as "up to date".
+    """
+    query = ("list", "--format=json", "--exclude-editable")
+    by_pip = parse_listing(run(ctx, ctx.pip_cmd(*query), timeout=300))
+    by_uv = parse_listing(run(ctx, ctx.uv_cmd(*query), timeout=300))
+    if by_pip is None or by_uv is None:
+        why = "could not compare what uv and pip list here, so pip is being used"
+    else:
+        unseen = sorted(by_pip.keys() - by_uv.keys())
+        if not unseen:
+            return True
+        why = (f"uv cannot see {len(unseen)} package(s) here (user site or system), "
+               f"so pip is being used")
+        log(f"Not visible to uv: {', '.join(unseen)}")
+    log(f"Using pip instead of uv: {why}")
+    (ctx.ui.warn if ctx.args.uv else ctx.ui.note)(why)
+    return False
+
+
 def get_outdated(ctx: Ctx) -> tuple[list[Pkg], str, str]:
     """Outdated packages. Returns (packages, source, error)."""
+    if (ctx.has_pip and not ctx.target.venv
+            and (ctx.use_uv_query or ctx.use_uv_install)):
+        ctx.trust_uv = uv_sees_everything(ctx)
     # An editable install is someone's working copy. `install --upgrade` would
     # replace it with whatever PyPI has under that name, so it never gets listed.
     query = ("list", "--outdated", "--format=json", "--exclude-editable")
-    # `uv pip list` has no way to ask for pre-releases, so --pre needs pip.
-    if ctx.uv and (not ctx.args.pre or not ctx.has_pip):
+    if ctx.use_uv_query:
         res = run(ctx, ctx.uv_cmd(*query), timeout=300)
         if res.ok:
             pkgs, err = parse_outdated(res.out)
@@ -1025,17 +1310,7 @@ def normalize_name(name: str) -> str:
 
 def installed_versions(ctx: Ctx) -> dict[str, str] | None:
     """Normalized name -> installed version, or None if that cannot be read."""
-    res = run(ctx, ctx.query_cmd("list", "--format=json"), timeout=300)
-    if not res.ok:
-        return None
-    try:
-        data = json.loads(res.out)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, list):
-        return None
-    return {normalize_name(str(item.get("name", ""))): str(item.get("version", ""))
-            for item in data if isinstance(item, dict)}
+    return parse_listing(run(ctx, ctx.query_cmd("list", "--format=json"), timeout=300))
 
 
 # --------------------------------------------------------------------------
@@ -1072,7 +1347,7 @@ def write_rollback(ctx: Ctx, pkgs: list[Pkg]) -> Path | None:
         log(f"Rollback write failed: {exc}")
         return None
     ctx.ui.ok(f"Rollback snapshot: {path.name} ({len(pinned)} pins)")
-    ctx.ui.note(ctx.undo_hint(path))
+    ctx.ui.command(ctx.undo_hint(path))
     log(f"Rollback file written: {path}")
     prune_rollbacks(ctx)
     return path
@@ -1099,7 +1374,7 @@ def show_rollbacks(ui: UI) -> int:
     ui.blank()
     ui.step("note", f"{len(rows)} rollback snapshot(s)", BLUE)
     ui.table(["When", "Pins", "File"], rows, aligns="<><")
-    ui.note("restore one with: pip install -r <file>")
+    ui.note("restore one with: <python> -m pip install -r <file>")
     return EXIT_OK
 
 
@@ -1114,8 +1389,9 @@ def run_audit(ctx: Ctx) -> tuple[bool, list[str]]:
     if ctx.args.dry_run:
         ctx.ui.note("[dry-run] would run pip-audit")
         return False, []
-    if importlib.util.find_spec("pip_audit") is None:
-        ctx.ui.warn("pip-audit not installed — skipping. Install with: pip install pip-audit")
+    if not ctx.target.has_pip_audit:
+        install = ctx.query_cmd("install", "pip-audit")
+        ctx.ui.warn(f"pip-audit not installed — skipping. Install with: {shlex.join(install)}")
         return False, []
     with ctx.ui.status("Auditing for known vulnerabilities (pip-audit)",
                        live=not ctx.args.verbose) as st:
@@ -1521,6 +1797,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Packages to exclude; glob patterns supported (e.g. --exclude 'boto*')")
     sel.add_argument("--only", nargs="+", default=[], metavar="PKG",
                      help="Upgrade only these packages; glob patterns supported")
+    sel.add_argument("--python", metavar="TARGET",
+                     help="Work on another interpreter: its path, a venv directory, "
+                          "or a version such as 3.14 (see --pythons)")
 
     beh = parser.add_argument_group("behaviour")
     beh.add_argument("--check-only", action="store_true",
@@ -1585,6 +1864,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Show the last N recorded runs and exit")
     out.add_argument("--rollbacks", action="store_true",
                      help="List the rollback snapshots on disk and exit")
+    out.add_argument("--pythons", action="store_true",
+                     help="List the Python interpreters on this machine and exit")
 
     return parser
 
@@ -1597,7 +1878,7 @@ def make_ui(args: argparse.Namespace) -> UI:
         except (AttributeError, ValueError, OSError):
             pass
     # Machine-readable output owns stdout; the human UI moves to stderr.
-    machine = args.json or args.summary_json
+    machine = (args.json or args.summary_json) and not args.pythons
     return UI(
         stream=sys.stderr if machine else sys.stdout,
         color=args.color,
@@ -1779,10 +2060,14 @@ def main(argv: list[str] | None = None) -> int:
 
     log_ok = setup_logging()
 
+    ignored_python = None
     if not args.no_config:
         config = load_config(ui)
         if config:
             apply_cli_precedence(args, config)
+            # Running from inside a venv is already a choice of interpreter.
+            if args.python is None and in_virtualenv():
+                ignored_python = config.pop("python", None)
             parser.set_defaults(**config)
             args = parser.parse_args(argv)
             ui = make_ui(args)
@@ -1798,9 +2083,9 @@ def main(argv: list[str] | None = None) -> int:
         return show_rollbacks(ui)
 
     # Fail fast in cron/launchd instead of hanging on input()
-    needs_tty = args.interactive or not (
+    needs_tty = not args.pythons and (args.interactive or not (
         args.yes or args.dry_run or args.check_only or args.json
-    )
+    ))
     if needs_tty and not sys.stdin.isatty():
         ui.error("Non-interactive session and no -y/--yes flag; refusing to prompt.")
         return EXIT_FATAL
@@ -1813,28 +2098,33 @@ def main(argv: list[str] | None = None) -> int:
 
     uv = find_uv(args.no_uv)
     ctx = Ctx(ui, args, pip_env(), uv)
+    if ignored_python is not None:
+        ui.note(f"ignoring \"python\": \"{ignored_python}\" from {CONFIG_PATH}: "
+                f"PakMan is running in a venv")
+    if args.python is not None:
+        target = resolve_python(ctx, args.python)
+        if target is not None:
+            ctx.aim(target)
+            log(f"Target interpreter: {ctx.python} ({target.version})")
+        elif not args.pythons:
+            # --pythons still lists: it is how to find a replacement.
+            return EXIT_FATAL
+    if args.pythons:
+        return show_pythons(ctx)
 
     sep = " · " if ui.uni else " | "
     facts = [
         ctx.python,
-        "venv" if in_virtualenv() else "global",
+        "venv" if ctx.target.venv else "global",
         f"uv+pip" if ctx.use_uv_install else ("uv check" if uv else "pip"),
     ]
     if args.dry_run:
         facts.append("dry-run")
     ui.banner(f"PakMan {VERSION}", sep.join(facts))
 
-    if not ctx.has_pip and not uv:
-        ui.error(f"Neither pip nor uv is available for {ctx.python}. "
-                 f"Install pip with: {ctx.python} -m ensurepip")
-        log("FATAL: neither pip nor uv available.")
-        return EXIT_FATAL
-    if not ctx.has_pip:
-        ui.note("this environment has no pip; using uv for everything")
     if args.uv and not uv:
         ui.warn("--uv requested but uv is not on PATH; falling back to pip.")
-
-    if not check_environment(ui, args.require_venv):
+    if not check_environment(ctx):
         return EXIT_FATAL
 
     # These only read, so they need not wait for (or be refused by) a real run.
@@ -1845,12 +2135,33 @@ def main(argv: list[str] | None = None) -> int:
         return run_upgrade(ctx, start)
 
 
-def run_upgrade(ctx: Ctx, start: float) -> int:
+def report_other_pythons(ctx: Ctx, others: list[Interp]) -> None:
+    """Nothing was outdated, but this interpreter may not be the one that matters."""
+    ctx.ui.blank()
+    ctx.ui.warn(f"This run only checked {ctx.target.label} ({ctx.target.size}): {ctx.python}")
+    for interp in others:
+        ctx.ui.command(f"{interp.label} has {interp.size}; check it with: "
+                       f"--python {shlex.quote(interp.ref)}")
+    log(f"Only checked {ctx.python} ({ctx.target.size}); more packages in: "
+        + ", ".join(f"{i.path} ({i.packages})" for i in others))
+
+
+def can_ask(ctx: Ctx) -> bool:
+    """Whether a question would reach someone who is there to answer it."""
+    args = ctx.args
+    unattended = (args.yes or args.quiet or args.check_only or args.dry_run
+                  or args.summary_json)
+    return not unattended and sys.stdin.isatty() and ctx.ui.tty
+
+
+def run_upgrade(ctx: Ctx, start: float, switched: bool = False) -> int:
     ui, args = ctx.ui, ctx.args
     live = not args.verbose
-    tool = "uv" if ctx.use_uv_install else "pip"
 
-    if args.upgrade_pip and ctx.has_pip and not (args.check_only or args.json):
+    if args.upgrade_pip and switched:
+        # Agreeing to check another interpreter is not agreeing to change its pip.
+        ui.note("--upgrade-pip does not apply here; pip is listed like any other package")
+    elif args.upgrade_pip and ctx.has_pip and not (args.check_only or args.json):
         with ui.status("Upgrading pip itself", live=live) as st:
             res = run(ctx, ctx.pip_cmd("install", "--upgrade", "pip"),
                       timeout=args.timeout, stream=args.verbose, dry=True)
@@ -1865,20 +2176,29 @@ def run_upgrade(ctx: Ctx, start: float) -> int:
 
     # -- outdated list, with a dependency-health baseline taken alongside it --
     baseline: list[str] | None = []
+    others: list[Interp] = []
     with ui.status("Checking for outdated packages", live=live) as st:
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pm-query") as pool:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="pm-query") as pool:
             fut_outdated = pool.submit(get_outdated, ctx)
             # A conflict that already existed is not this run's fault; taking
             # the baseline now is free because it overlaps the slow query.
             fut_baseline = pool.submit(pip_check, ctx) if not args.dry_run else None
+            # Only a default can be the wrong interpreter: a venv was entered
+            # on purpose, and so was anything --python named.
+            fut_others = (pool.submit(better_pythons, ctx)
+                          if not (ctx.chosen or ctx.target.venv or args.json) else None)
             outdated, source, error = fut_outdated.result()
             if fut_baseline is not None:
                 baseline = fut_baseline.result()
+            if fut_others is not None:
+                others = fut_others.result()
         if error:
             st.done(f"Could not read the outdated list: {error}", glyph="fail", color=RED)
             log(f"FATAL: {error}")
             return EXIT_FATAL
         st.done(f"Found {len(outdated)} outdated package(s) (via {source})")
+    # Not before the query: it decides whether uv can be used here at all.
+    tool = "uv" if ctx.use_uv_install else "pip"
 
     if baseline:
         ui.note(f"{len(baseline)} pre-existing dependency conflict(s) — not caused by this run")
@@ -1906,10 +2226,34 @@ def run_upgrade(ctx: Ctx, start: float) -> int:
         ])
         return EXIT_OUTDATED if args.check_only and outdated else EXIT_OK
 
+    if not outdated and not excluded and others:
+        report_other_pythons(ctx, others)
+        best = max(others, key=lambda i: i.packages)
+        try:
+            switch = can_ask(ctx) and confirm(
+                ui, f"\n{ui.g['bullet']} Check {best.label} ({best.size}) instead? (y/N): ")
+        except KeyboardInterrupt:
+            ui.blank()
+            ui.warn("Interrupted — nothing was upgraded.")
+            log("Run interrupted at the interpreter prompt.")
+            finish_reporting(ctx, build_record(ctx, [], [], excluded, baseline or [], [],
+                                               time.monotonic() - start, None, tool, True,
+                                               EXIT_INTERRUPT))
+            return EXIT_INTERRUPT
+        if switch:
+            ctx.aim(best)
+            log(f"Switched to {ctx.python} ({best.version}) at the prompt.")
+            ui.blank()
+            ui.step("sync", f"Checking {best.label}", BLUE)
+            if not check_environment(ctx):
+                return EXIT_FATAL
+            return run_upgrade(ctx, start, switched=True)
+
     if not outdated:
         elapsed = time.monotonic() - start
         ui.blank()
-        ui.panel("Nothing to upgrade" if excluded else "All packages are up to date", [
+        ui.panel("Nothing to upgrade" if excluded
+                 else f"All packages are up to date ({ctx.target.label})", [
             f"{ui.c(pad('Excluded', 14), GREY)}{excluded}",
             f"{ui.c(pad('Elapsed', 14), GREY)}{human_time(elapsed)}",
         ], color=GREEN)
@@ -1925,6 +2269,10 @@ def run_upgrade(ctx: Ctx, start: float) -> int:
     ui.blank()
     ui.step("search", f"{len(outdated)} outdated package(s)", BLUE)
     outdated_table(ui, outdated)
+    if others:
+        best = max(others, key=lambda i: i.packages)
+        ui.command(f"this only covers {ctx.target.label} ({ctx.target.size}); {best.label} "
+                   f"has {best.size}: --python {shlex.quote(best.ref)}")
 
     if args.check_only:
         elapsed = time.monotonic() - start
@@ -2016,7 +2364,7 @@ def run_upgrade(ctx: Ctx, start: float) -> int:
         if resolved:
             ui.ok(f"{len(resolved)} pre-existing conflict(s) resolved by this run")
         if new_conflicts and rollback is not None:
-            ui.note(ctx.undo_hint(rollback))
+            ui.command(ctx.undo_hint(rollback))
         for line in new_conflicts:
             log(f"NEW CONFLICT: {line}")
 

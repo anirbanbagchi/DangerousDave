@@ -1,4 +1,4 @@
-.TH PAKMAN.PY 1 "2026-11-22" "3.2.0" "User Commands"
+.TH PAKMAN.PY 1 "2026-12-02" "3.3.0" "User Commands"
 .SH NAME
 PakMan.py \- a graphical, fast, careful Python package updater
 .SH SYNOPSIS
@@ -6,8 +6,10 @@ PakMan.py \- a graphical, fast, careful Python package updater
 [\fIOPTIONS\fR]
 .SH DESCRIPTION
 .B PakMan.py
-upgrades the outdated Python packages of the interpreter that runs it. It
-renders the outdated list as a box\-drawn table, attempts a single batch
+upgrades the outdated Python packages of one interpreter: the one that runs it,
+or the one named with
+.BR \-\-python .
+It renders the outdated list as a box\-drawn table, attempts a single batch
 resolver run before falling back to isolated per\-package upgrades, writes a
 rollback snapshot first, distinguishes dependency conflicts it introduced from
 ones that were already there, refuses to run twice at once, and audits every
@@ -15,10 +17,12 @@ subprocess to
 .I ~/.pakman.log\c
 \&.
 .PP
-To update a virtual environment, invoke PakMan with that environment's
-interpreter:
+Each Python version has its own packages, so "up to date" refers to that
+interpreter only. A virtual environment is not required. To update one, name its
+directory or invoke PakMan with its interpreter:
 .RS
 .EX
+python3 PakMan.py --python ~/projects/api/.venv -y
 ~/projects/api/.venv/bin/python PakMan.py -y
 .EE
 .RE
@@ -65,6 +69,17 @@ may not appear in both
 .B \-\-only
 and
 .BR \-\-exclude .
+.TP
+.BI \-\-python " TARGET"
+Work on another interpreter instead of the one running PakMan. TARGET is a path
+to an interpreter, a virtual environment directory (its bin/python is used), or
+a version such as
+.B 3.14
+or
+.BR 3.14.2 ,
+looked up among the interpreters found by discovery. Anything that is not a
+version is treated as a path. See
+.BR "Choosing the Interpreter" .
 .SS Behaviour
 .TP
 .B \-\-check\-only
@@ -93,9 +108,10 @@ Refuse source distributions by passing
 to the installer, so no sdist build code executes.
 .TP
 .B \-\-require\-venv
-Refuse to run outside a virtual environment (exit 1). Without it, running
-against a global interpreter prints a warning naming the interpreter, plus a
-further warning if the interpreter is marked externally managed (PEP 668).
+Refuse to run unless the target interpreter is a virtual environment (exit 1).
+Without it, running against a global interpreter prints a warning naming the
+interpreter, plus a further warning if the interpreter is marked externally
+managed (PEP 668).
 .TP
 .B \-\-audit
 Run
@@ -132,11 +148,12 @@ injection.
 Use
 .B uv
 for the installs as well as the outdated check. Typically several times faster
-than pip. Requires uv on PATH; if it is missing, PakMan warns and uses pip.
+than pip. Requires uv on PATH; if it is missing, or cannot see every package of
+an interpreter outside a virtual environment, PakMan warns and uses pip.
 .TP
 .B \-\-no\-uv
 Do not use uv at all, even if it is installed. By default uv is used for the
-outdated check whenever it is present.
+outdated check whenever it is present and sees every package that pip sees.
 .TP
 .BI \-\-jobs " N"
 Number of parallel wheel-prefetch workers, 1 to 16. Default is
@@ -192,15 +209,14 @@ which reports what is outdated and exits. Both move the human-readable UI to
 stderr so stdout stays parseable.
 .TP
 .B \-\-log\-json
-Append one structured JSON record per run (upgraded, failures, excluded,
-conflicts, new conflicts, rollback path, installer, elapsed, exit code) to
+Append one structured JSON record per run (interpreter, upgraded, failures,
+excluded, conflicts, new conflicts, rollback path, installer, elapsed, exit
+code) to
 .IR ~/.pakman_history.jsonl .
 On by default. Every run that gets past the outdated check adds a record,
 .B \-\-check\-only
 included;
-.B \-\-dry\-run
-and
-.B \-\-json
+.BR \-\-dry\-run ", " \-\-json " and " \-\-pythons
 never do. The file is trimmed to the newest 500 records. Given explicitly, this
 flag overrides
 .B """log_json"": false"
@@ -218,6 +234,14 @@ Print the last N recorded runs as a table and exit. Default is
 .B \-\-rollbacks
 List the rollback snapshots on disk, newest first, and exit.
 .TP
+.B \-\-pythons
+List the interpreters found on this machine, newest first, with version,
+package count, status (current, externally managed, no pip) and path, and exit.
+The current one is the interpreter PakMan would work on; it gets its own row if
+discovery does not find it. Read-only: takes no lock and is not recorded in the
+history file. Always prints a table, even with
+.BR \-\-json .
+.TP
 .B \-\-version
 Print the version and exit.
 .SH EXIT STATUS
@@ -230,8 +254,10 @@ reported in the summary, the log, and the JSON record.
 .B 1
 Fatal error (non-interactive session without \-y,
 .B \-\-require\-venv
-outside a venv, another run holds the lock, the outdated list could not be
-read).
+outside a venv, a
+.B \-\-python
+target that is missing or not a working Python, another run holds the lock, the
+outdated list could not be read).
 .TP
 .B 2
 Run completed but one or more packages failed.
@@ -243,6 +269,64 @@ found outdated packages.
 .B 130
 Interrupted with Ctrl-C or SIGTERM.
 .SH FEATURES
+.SS Choosing the Interpreter
+Each Python version has its own set of packages, and so does each virtual
+environment. PakMan checks one interpreter per run, so "up to date" describes
+that one and no other; the panel names its version. After a newer Python is
+installed,
+.B python3
+usually means that one, which starts almost empty, while your packages stay with
+the older version. Not being in a virtual environment is not the cause of that,
+and a virtual environment is not required. To copy packages to another Python,
+use
+.BR PakLibMigrate.py (1).
+.PP
+With
+.B \-\-python
+everything applies to the target: the pip, uv and pip-audit commands, the
+rollback snapshot and its undo command, the virtual environment and PEP 668
+checks, and the
+.B python
+field of the JSON record. Symlinks in the path are not resolved, because the
+Python of a virtual environment is a symlink to its base interpreter.
+.PP
+A version is two or three numbers, compared number by number, so 3.1 never
+matches 3.14. If several interpreters match, one that is not externally managed
+is preferred. Versions are looked up in fixed install locations only: python.org
+framework builds,
+.IR /opt/homebrew/bin ,
+.IR /usr/local/bin ,
+pyenv and uv. PATH is never searched, because its entries can be hijacked, so a
+bare name such as python3.14 does not work.
+Anything elsewhere, such as a virtual environment or Apple's
+.IR /usr/bin/python3 ,
+has to be given as a path.
+.PP
+When
+.B \-\-python
+is not set, on the command line or in the configuration file, and the
+interpreter is not a virtual environment, PakMan also looks for another Python
+that holds more packages, is not externally managed, and can be updated with
+pip or uv. If nothing is outdated, and
+.BR \-\-only " and " \-\-exclude
+hid nothing, a warning names the Python that was checked and its package count,
+then each other Python with the
+.B \-\-python
+option that selects it. On a terminal, PakMan then asks whether to check the
+one with the most packages instead. Yes checks it, with the usual confirmation
+before any upgrade; anything else ends the run as normal. If something is
+outdated, a single note follows the table, with no question.
+.PP
+The question is not asked with
+.BR \-y ", " \-q
+(which prints only the warning),
+.BR \-\-check\-only ", " \-\-dry\-run " or " \-\-summary\-json ,
+and
+.B \-\-json
+skips the search altogether. PakMan never upgrades an interpreter you did not
+choose:
+.B \-y
+never switches.
 .SS New versus Pre-existing Conflicts
 A
 .B pip check
@@ -264,6 +348,20 @@ pip exits 0 when the resolver keeps a package where it is, so installed versions
 are compared afterwards: such packages are reported as held back, not upgraded.
 Editable installs are left out of the outdated list, because an upgrade would
 replace the working copy with whatever PyPI has under that name.
+.SS uv Outside a Virtual Environment
+uv reads only the interpreter's own site-packages. Outside a virtual environment
+it misses packages that pip sees: those in the user site
+.RB ( "pip install \-\-user" )
+and the system packages of Apple's
+.IR /usr/bin/python3 .
+PakMan compares uv's package list with pip's there. If pip lists a package that
+uv does not, or either list cannot be read, pip is used for both the outdated
+check and the installs, and a note (a warning with
+.BR \-\-uv )
+says how many packages uv cannot see. The comparison is skipped inside a virtual
+environment, with
+.BR \-\-no\-uv ,
+and where there is no pip.
 .SS Environments Without pip
 A venv created by uv has no pip. PakMan then uses uv for the outdated check,
 installs, the dependency check, and
@@ -289,9 +387,14 @@ all, the run continues with a warning rather than refusing.
 Current versions are pinned to
 .I ~/.pakman_rollback_YYYYMMDD_HHMMSS.txt
 before anything is upgraded. Undo a run with
-.BR "pip install -r <file>" ;
+.BR "<python> -m pip install -r <file>" ,
+where <python> is the interpreter that was upgraded, or with
+.B uv pip install \-\-python <python> -r <file>
+if it has no pip. The run prints the exact command, and the
+.B python
+field of its JSON record names the interpreter.
 .B \-\-rollbacks
-lists what is available.
+lists what is available, ending with the same <python> -m pip command.
 .SS Security Hardening
 Package names are validated against PEP 508 naming rules before reaching any
 subprocess. Log, history, lock and rollback files are created mode 0600, and
@@ -299,7 +402,11 @@ the log rotates at 2 MB keeping 3 generations. Subprocesses inherit no stdin,
 have no controlling terminal, and run with
 .BR PIP_NO_INPUT=1 ,
 so pip never stops to ask a question there is nothing to answer with. Each runs
-in its own process group, and a timeout or interrupt stops the whole group. Every
+in its own process group, and a timeout or interrupt stops the whole group.
+Other interpreters are looked for only in fixed install locations and probed
+with
+.BR "python -I" ,
+so a file planted in the current directory is never imported. Every
 subprocess call writes an AUDIT line with the exact shell-quoted command, exit
 code, and duration to the log.
 .SS Clean Interrupts and Cron Safety
@@ -312,10 +419,18 @@ the tool exits 1 immediately instead of hanging on the prompt.
 .SH CONFIGURATION
 .I ~/.pakmanrc.json
 supplies defaults for any of
-.BR exclude ", " only ", " pre ", " only_binary ", " require_venv ", " audit ,
+.BR exclude ", " only ", " python ", " pre ", " only_binary ", " require_venv ", " audit ,
 .BR no_uv ", " uv ", " no_rollback ", " no_batch ", " no_prefetch ", " notify ", " jobs ,
 .BR retries ", " timeout ", " log_json ", " color ", " ascii ", and " export .
-Command-line flags override it; unknown or mistyped keys warn and are ignored.
+The
+.B python
+key is a string and takes the same values as
+.BR \-\-python .
+It is ignored, with a note, when PakMan is run with the interpreter of a virtual
+environment, because that environment was chosen on purpose;
+.B \-\-python
+on the command line still wins. Command-line flags override the file; unknown or
+mistyped keys warn and are ignored.
 .PP
 .EX
 {
@@ -351,8 +466,19 @@ Preview outdated packages (exit 3 if any found):
 python3 PakMan.py --check-only
 .EE
 .TP
-Update a specific virtualenv:
+See which Pythons are installed and how many packages each has:
 .EX
+python3 PakMan.py --pythons
+.EE
+.TP
+Update the packages of another Python version:
+.EX
+python3 PakMan.py --python 3.14
+.EE
+.TP
+Update a specific virtualenv (either form):
+.EX
+python3 PakMan.py --python ~/projects/api/.venv -y
 ~/projects/api/.venv/bin/python PakMan.py -y
 .EE
 .TP
@@ -408,7 +534,7 @@ Optional defaults for command-line flags.
 .I ~/.pakman_rollback_YYYYMMDD_HHMMSS.txt
 Version snapshot written before upgrading; the five newest are kept. Restore
 with
-.BR "pip install -r <file>" .
+.BR "<python> -m pip install -r <file>" .
 Mode 0600.
 .SH ENVIRONMENT
 .TP
@@ -421,8 +547,10 @@ When set, disables color under
 or unset disables color and the live progress line under
 .BR "\-\-color auto" .
 .SH REQUIREMENTS
-Python 3.10 or later (standard library only) with pip available as
-.BR "python -m pip" .
+Python 3.10 or later to run PakMan (standard library only), with pip available
+as
+.B python -m pip
+in the target interpreter, or uv on PATH where there is no pip.
 .PP
 .B uv
 (\fIhttps://github.com/astral\-sh/uv\fR) is optional: used for the outdated
@@ -440,4 +568,5 @@ flag requires
 Anirban Bagchi
 .SH SEE ALSO
 .BR pip (1),
+.BR PakLibMigrate.py (1),
 .BR brewmaster.py (1)
