@@ -14,7 +14,7 @@ Each skill is a folder containing a `SKILL.md` (instructions + YAML frontmatter)
 
 | Skill | What it does | Notable contents |
 | --- | --- | --- |
-| [`mac-utilities/`](mac-utilities/) | Drives this repo's macOS maintenance CLIs — BrewMaster, PakMan, `all_python`, and friends. Encodes their exit-code contract and safety invariants. | Points at [`../mac-utilities/skills/`](../mac-utilities/skills/) |
+| [`mac-utilities/`](mac-utilities/) | Drives this repo's macOS maintenance CLIs — BrewMaster, PakMan, PakLibMigrate, `all_python`, and friends. Encodes their exit-code contract and safety invariants. | Points at [`../mac-utilities/skills/`](../mac-utilities/skills/) |
 
 ### Document & File Formats
 

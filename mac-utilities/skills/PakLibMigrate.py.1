@@ -1,0 +1,593 @@
+.TH PAKLIBMIGRATE.PY 1 "2026-12-02" "1.0.0" "User Commands"
+.SH NAME
+PakLibMigrate.py \- copy the Python packages of one interpreter to another
+.SH SYNOPSIS
+.B python3 PakLibMigrate.py
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B PakLibMigrate.py
+copies the Python packages of one interpreter (the source) to another (the
+target), for example from 3.14 to a newly installed 3.15. The source is only
+read. The target is changed only after a plan, a rehearsal in a throwaway
+virtual environment and a confirmation, from the same files that were
+rehearsed, and a run can be reversed with
+.BR \-\-undo .
+.PP
+It works out which packages can be installed on the target and at which
+version, says why the others cannot, and installs the rest.
+.RS
+.EX
+python3 PakLibMigrate.py --from 3.14 --to 3.15 --check-only
+python3 PakLibMigrate.py --from 3.14 --to 3.15
+.EE
+.RE
+.SH OPTIONS
+.SS Selection
+.TP
+.BI \-\-from " SRC"
+The interpreter to copy from: a path to an interpreter, a virtual environment
+directory (its bin/python is used), or a version such as
+.B 3.14
+or
+.BR 3.14.2 ,
+looked up among the interpreters found by discovery. Anything that is not a
+version is treated as a path. Without it, a run on a terminal proposes the
+discovered Python with the most packages and asks. With
+.BR \-y ", " \-\-json ,
+or no terminal, the source is never guessed. See
+.BR "Choosing the Interpreters" .
+.TP
+.BI \-\-from\-file " FILE"
+Read
+.I name
+and
+.I name==version
+lines from a requirements or freeze file instead of an interpreter. Any other
+line is reported as skipped and never executed. Not with
+.BR \-\-from .
+.TP
+.BI \-\-to " DST"
+The interpreter to copy to, in the same forms as
+.BR \-\-from .
+Default is the Python running this script.
+.TP
+.BI \-\-new\-venv " DIR"
+Create a virtual environment at DIR from the Python of
+.B \-\-to
+and migrate into that instead. DIR must not exist, or must be empty. It is
+created after the confirmation.
+.TP
+.BI \-\-scope " top|requested|all"
+Packages to migrate. Default is
+.BR top :
+packages that nothing else installed needs.
+.B requested
+selects the packages pip marks as installed by name, and
+.B all
+selects everything.
+.B \-\-from\-file
+always means everything in the file.
+.TP
+.BI \-\-only " PATTERN" " ..."
+Migrate only packages matching these names or globs, case-insensitively.
+.TP
+.BI \-\-exclude " PATTERN" " ..."
+Packages to leave out. Case-insensitive globs. An excluded package still
+arrives if a selected one needs it. A name may not appear in both
+.B \-\-only
+and
+.BR \-\-exclude .
+.TP
+.BI \-\-include " PATTERN" " ..."
+Put back packages that are skipped automatically: pip, setuptools and wheel,
+obsolete backports, and dependencies.
+.TP
+.BR \-y ", " \-\-yes
+Migrate without asking. Mutually exclusive with
+.BR \-\-interactive .
+.TP
+.BR \-i ", " \-\-interactive
+Pick packages from a numbered table. Accepts selections like
+.BR 1,3,5\-7 ,
+.BR all ,
+or
+.BR none .
+The usual confirmation follows. Mutually exclusive with
+.BR \-y ", " \-q " and " \-\-json .
+.SS Versions
+.TP
+.BI \-\-versions " min|compatible|exact|latest"
+Version policy. Default is
+.BR min :
+the version on the source, or newer.
+.B compatible
+is the same release series (~=),
+.B exact
+is the same version, and
+.B latest
+sets no constraint, so a package may arrive older than on the source; the plan
+flags that.
+.TP
+.BI \-\-spec " SPEC"
+Version specifier for one package, such as
+.BR 'numpy<3' .
+Replaces the policy for that package. Repeatable.
+.TP
+.BI \-\-constraint " FILE"
+Constraints file for pip's resolver. Only comments and lines with a name and
+versions are accepted; URLs and options are refused with exit 1. Repeatable.
+.TP
+.B \-\-pre
+Allow pre-release versions.
+.TP
+.B \-\-allow\-downgrade
+Let packages already on the target be replaced by older ones.
+.SS Builds
+.TP
+.BI \-\-builds " ask|allow|never"
+What to do with packages that have no wheel for the target and must be built,
+which runs their code. Default is
+.BR ask :
+list them and ask. With
+.BR \-y ,
+or without a terminal,
+.B ask
+behaves like
+.BR never .
+.TP
+.BI \-\-allow\-build " NAME" " ..."
+Allow these packages to be built, whatever
+.B \-\-builds
+says. Case-insensitive globs.
+.TP
+.B \-\-direct\-urls
+Also migrate packages installed from version control or a direct URL. They are
+built, so
+.B \-\-builds
+applies.
+.TP
+.B \-\-editables
+After everything else, install editable projects on the target with
+.BR "pip install \-e" ,
+which runs their build backend, and with
+.BR \-\-no\-deps .
+They are not rehearsed.
+.SS Safety
+.TP
+.B \-\-no\-rehearsal
+Skip the trial install into a throwaway virtual environment, its
+.B pip check
+and the imports.
+.TP
+.B \-\-no\-import\-check
+Skip importing the packages in the rehearsal.
+.TP
+.B \-\-strict
+Change nothing if any selected package cannot be migrated, and exit 2.
+.TP
+.B \-\-require\-venv
+Refuse a target that is not a virtual environment (exit 1).
+.TP
+.B \-\-break\-system\-packages
+Allow an externally managed (PEP 668) target. Without it, such a target is
+refused (exit 1).
+.TP
+.B \-\-user
+Install into the user site of the target. Not with a virtual environment.
+.TP
+.BI \-\-wheelhouse " DIR"
+Keep downloaded and built wheels in DIR and reuse them. Without it they are
+temporary. DIR must belong to the user running the script and must not be
+writable by group or others.
+.TP
+.B \-\-no\-lock
+Allow concurrent runs by skipping the single-instance lock.
+.TP
+.B \-\-no\-config
+Ignore
+.IR ~/.paklibmigraterc.json .
+.TP
+.B \-\-notify
+Send a native macOS notification (via
+.BR osascript )
+when a run that can change something ends. Notification text is escaped to
+prevent AppleScript injection.
+.SS Modes
+.TP
+.B \-\-check\-only
+Show the plan and exit. Read-only: takes no lock, builds nothing and imports
+nothing. Exits with status 3 if there is something to migrate.
+.TP
+.B \-\-json
+Print the plan as JSON to stdout and exit, with the same exit status as
+.BR \-\-check\-only .
+The human-readable output moves to stderr.
+.TP
+.B \-\-dry\-run
+Show the plan and the commands a real run would use, without running them. With
+.BR \-\-undo ,
+show what undo would do.
+.TP
+.BI \-\-export " FILE"
+Write the requirements list to FILE and exit, with skipped packages as
+comments. Works offline and needs no target.
+.TP
+.BI \-\-lock\-file " FILE"
+Also write the resolved versions, with hashes, to FILE: what is still to be
+installed on the target. With neither
+.B \-y
+nor a terminal, it implies
+.BR \-\-check\-only .
+.TP
+.BI \-\-undo " [FILE]"
+Reverse a run, using its rollback file, or the newest one without FILE. This
+changes the target. It shows what it would do and asks first, unless
+.B \-y
+is given. See
+.BR Undo .
+.TP
+.B \-\-rollbacks
+List the rollback files on disk and exit.
+.TP
+.B \-\-pythons
+List the interpreters found on this machine and exit.
+.TP
+.BI \-\-history " [N]"
+Print the last N recorded runs as a table and exit. Default is
+.BR 15 .
+.TP
+.B \-\-version
+Print the version and exit.
+.SS Performance
+.TP
+.BI \-\-jobs " N"
+Number of parallel checks, downloads and imports, 1 to 16. Default is
+.BR 8 .
+.TP
+.BI \-\-retries " N"
+Attempts per network step before it is given up on. Retries use exponential
+backoff. Default is
+.BR 2 ,
+minimum is
+.BR 1 .
+Only network trouble is retried.
+.TP
+.BI \-\-timeout " SECS"
+Timeout per package in seconds. A pip call for a whole set gets this plus 20
+seconds per package. Default is
+.BR 600 .
+.SS Output
+.TP
+.BI \-\-color " auto|always|never"
+Force or suppress ANSI color. Default
+.B auto
+respects
+.BR NO_COLOR ,
+.BR TERM=dumb ,
+and whether stdout is a terminal.
+.TP
+.B \-\-ascii
+ASCII-only output: no box-drawing characters and no emoji.
+.TP
+.BR \-q ", " \-\-quiet
+Print only warnings, errors and questions. Mutually exclusive with
+.BR \-\-interactive .
+.TP
+.BR \-v ", " \-\-verbose
+Stream raw pip output instead of progress indicators.
+.TP
+.B \-\-summary\-json
+Print a machine-readable summary of the run to stdout when it ends. The
+human-readable output moves to stderr.
+.TP
+.B \-\-log\-json
+Append one JSON record per run to
+.IR ~/.paklibmigrate_history.jsonl .
+On by default.
+.BR \-\-check\-only ,
+.B \-\-json
+and
+.B \-\-undo
+are recorded;
+.BR \-\-dry\-run ,
+.B \-\-export
+and the listing modes are not. The file is trimmed to the newest 500 records.
+.TP
+.B \-\-no\-log\-json
+Do not record this run in the history file. Setting
+.B """log_json"": false"
+in the configuration file does the same for every run.
+.SH EXIT STATUS
+.TP
+.B 0
+Success, nothing to do, or the user said no.
+.TP
+.B 1
+Fatal error (usage error, non-interactive session without \-y, a source or
+target that cannot be used, package index unreachable, another run holds the
+lock, not enough disk space). A usage error exits 1 because 2 has another
+meaning here.
+.TP
+.B 2
+Completed, but one or more selected packages were not migrated, or new
+dependency conflicts remain. With
+.BR \-\-undo ,
+something could not be undone.
+.B \-\-dry\-run
+exits 2 if a selected package cannot be migrated.
+.TP
+.B 3
+.B \-\-check\-only
+or
+.B \-\-json
+found something to migrate. Not an error. It wins over 2; skipped packages do
+not count.
+.TP
+.B 130
+Interrupted with Ctrl-C or SIGTERM.
+.SH FEATURES
+.SS How a Run Works
+The interpreters are described and the packages of both sides read by scripts
+run with
+.BR "python -I" .
+Packages are selected. pip is asked what it would install from wheels, for each
+package and then for all of them together, and what stands in the way is set
+aside with a reason. The plan is shown;
+.BR \-\-check\-only ", " \-\-json " and " \-\-dry\-run
+stop there. Packages with no wheel are built, if that is allowed. Every file is
+downloaded, checked against the hash the index gives and locked by SHA-256, and
+disk space is checked. The locked files are installed offline in a throwaway
+virtual environment, checked with
+.B pip check
+and imported. After a confirmation, a rollback file is written and the same
+files are installed on the target, offline, with the same pip options. Then
+the installed versions and dependencies are checked, and every package of the
+source is accounted for: migrated, dependency, already there, skipped, not
+selected, failed, no longer needed, lost with a package that failed or was
+skipped, or missing where something on the target needs it.
+.PP
+Stopping the run before the install leaves the target as it was. A package that
+fails at any stage is dropped and the rest go on, unless
+.B \-\-strict
+is given. Commands left for the user (editable projects, URLs, playwright,
+ipykernel) are printed, never run.
+.SS Choosing the Interpreters
+A version is two or three numbers, compared number by number, so 3.1 never
+matches 3.14. If several interpreters match, a regular build is preferred to a
+free-threaded one, then one that is not externally managed; 3.15t asks for the
+free-threaded build. Versions are looked up in fixed install locations only:
+python.org framework builds,
+.IR /opt/homebrew/bin ,
+.IR /usr/local/bin ,
+pyenv and uv. PATH is never searched, because its entries can be hijacked.
+Anything elsewhere has to be given as a path. Symlinks are not resolved,
+because the Python of a virtual environment is a symlink to its base
+interpreter.
+.PP
+A target that is the source, is not writable, or is externally managed (PEP
+668) is refused with exit 1. The read-only modes only warn about the last two.
+.SS Choosing Packages
+Skipped, each with its reason: pip, setuptools and wheel; obsolete backports of
+standard library modules; editable installs and packages installed from version
+control or a URL, unless
+.BR \-\-editables " or " \-\-direct\-urls
+is given; packages whose URL holds a credential or that came from a local
+directory; damaged installs, and names or versions that are not valid.
+.B \-\-include
+puts back the first two, and dependencies that the scope leaves out.
+.SS Version Policies
+For a package at 2.3.1 on the source,
+.B min
+means >=2.3.1,
+.B compatible
+means ~=2.3.1,
+.B exact
+means ==2.3.1, and
+.B latest
+means no constraint. pip picks the newest version that fits. The policy applies
+to the selected packages; dependencies follow at whatever versions suit the
+target. Packages already on the target are left alone if they satisfy the
+requirement, and are never replaced by older ones without
+.BR \-\-allow\-downgrade .
+An editable install on the target is never replaced.
+.SS Builds and Code Execution
+Building a source package runs its code.
+.BR \-\-check\-only ", " \-\-json ", " \-\-dry\-run " and " \-\-export
+build nothing and import nothing: while resolving, pip runs in a Python that
+refuses to start any other program (except the keyring command line), because
+pip builds what is required by URL even in a dry run. Packages are built one
+at a time, so
+allowing one does not allow its dependencies, and what a build needs comes as
+wheels. In a real run, package code is run by the builds that are allowed, by
+.BR \-\-editables ,
+and by the import check, which imports the selected packages in the rehearsal,
+and those that fail there once more on the source
+.RB ( \-\-no\-import\-check
+turns it off). Start-up lines in .pth files run whenever the Python that has
+them starts. The rehearsal keeps files apart; it is not a sandbox.
+.SS Rehearsal and Import Checks
+The throwaway virtual environment also sees what the target has. Only
+dependency conflicts that the target did not have before count. Up to 10
+modules of each selected package are imported, 60 seconds in all, leaving out
+private modules, tests, docs and examples. One that fails there, and works on
+or does not exist on the source, is a regression, and its package is dropped;
+with
+.B \-\-from\-file
+any failure drops it.
+.SS Undo
+The rollback file is written before the target changes. Undo uninstalls what
+the run added, and reinstalls the previous versions of what it changed from
+the index, as wheels. A package that is now at another version than
+the run installed is left alone. The recorded interpreter must still exist and
+be the same minor version and build. The file is marked once it is undone, and
+.B \-\-undo
+alone takes the newest that is not. A FILE that is not one of the user's own,
+and names an unknown interpreter, needs a yes on a terminal.
+A virtual environment made by
+.B \-\-new\-venv
+is not deleted. If an install fails nothing is removed automatically: the undo
+is offered on a terminal, and printed as a command otherwise.
+.SS Wheelhouse and Private Indexes
+Index settings are those of pip (pip.conf, PIP_INDEX_URL and so on). Settings
+that would redirect or alter an install are ignored, from the environment and
+from pip.conf. A wheel kept in
+.B \-\-wheelhouse
+is reused only if its hash is the one the index gives, or if this tool built it
+and its hash still matches.
+.SS Security Hardening
+Package names, versions and specifiers are validated before reaching any
+subprocess. Log, history, lock, rollback and output files are created mode
+0600. Subprocesses start in a new, empty, private directory, inherit no stdin,
+have no controlling terminal, and run in their own process group. PYTHONPATH
+and similar variables are removed. A package is never installed from a
+recorded URL that holds credentials, and the credentials in URLs are hidden
+when printed. sudo is never used. Every subprocess call writes an AUDIT line
+with the exact shell-quoted command, exit code, and duration to the log.
+.SS Clean Interrupts and Cron Safety
+Ctrl-C, SIGTERM or SIGHUP stops every running subprocess, says whether the
+target was changed, and exits 130. A pip that is changing the target is left
+to finish, so that no package is left half installed: for up to two minutes
+after Ctrl-C, ten seconds after the others. A second signal stops it at once.
+In a non-TTY session without
+.BR \-y ,
+a run that could change something exits 1 immediately instead of hanging on the
+prompt.
+.SH CONFIGURATION
+.I ~/.paklibmigraterc.json
+supplies defaults for any of
+.BR from ", " to ", " scope ", " only ", " exclude ", " include ", " versions ,
+.BR spec ", " constraint ", " pre ", " allow_downgrade ", " builds ", " allow_build ,
+.BR direct_urls ", " editables ", " no_rehearsal ", " no_import_check ", " strict ,
+.BR require_venv ", " break_system_packages ", " user ", " wheelhouse ", " notify ,
+.BR jobs ", " retries ", " timeout ", " log_json ", " color ", and " ascii .
+Command-line flags override the file, and a list given there replaces the
+configured one. Unknown keys, mistyped values and invalid choices warn and are
+ignored. The
+.B to
+key is ignored, with a note, when PakLibMigrate is run with the interpreter of
+a virtual environment.
+.PP
+.EX
+{
+  "versions": "compatible",
+  "exclude": ["boto*", "awscli"],
+  "wheelhouse": "~/wheels"
+}
+.EE
+.SH EXAMPLES
+.TP
+See which Pythons are installed and how many packages each has:
+.EX
+python3 PakLibMigrate.py --pythons
+.EE
+.TP
+Preview a migration (exit 3 if there is something to migrate):
+.EX
+python3 PakLibMigrate.py --from 3.14 --to 3.15 --check-only
+.EE
+.TP
+Migrate, with a plan, a rehearsal and a confirmation:
+.EX
+python3 PakLibMigrate.py --from 3.14 --to 3.15
+.EE
+.TP
+Migrate into a new virtual environment instead:
+.EX
+python3 PakLibMigrate.py --from 3.14 --to 3.15 --new-venv ~/envs/work315
+.EE
+.TP
+Pick packages from a numbered table:
+.EX
+python3 PakLibMigrate.py --from 3.14 --to 3.15 -i
+.EE
+.TP
+Hold one package back, and allow one to be built:
+.EX
+python3 PakLibMigrate.py --from 3.14 --to 3.15 --spec 'numpy<3' --allow-build docopt
+.EE
+.TP
+Unattended, all or nothing, into a virtual environment:
+.EX
+python3 PakLibMigrate.py --from-file freeze.txt --to .venv --require-venv --strict -y
+.EE
+.TP
+Offline, from a directory of wheels:
+.EX
+PIP_NO_INDEX=1 PIP_FIND_LINKS=~/wheels python3 PakLibMigrate.py --from 3.14 --to 3.15
+.EE
+.TP
+List what cannot be migrated, and why:
+.EX
+python3 PakLibMigrate.py --from 3.14 --to 3.15 --json |
+  jq -r '.plan[] | select(.how == "problem") | "\e(.name): \e(.reason)"'
+.EE
+.TP
+List the rollback files, and reverse the newest run:
+.EX
+python3 PakLibMigrate.py --rollbacks
+python3 PakLibMigrate.py --undo
+.EE
+.SH FILES
+.TP
+.I ~/.paklibmigrate.log
+Timestamped log of all runs with per-command AUDIT lines. Mode 0600, rotated
+at 2 MB with 3 generations kept.
+.TP
+.I ~/.paklibmigrate_history.jsonl
+One JSON record per run, trimmed to the newest 500. Mode 0600.
+.TP
+.I ~/.paklibmigrate.lock
+Single-instance lock held for the duration of a run. Mode 0600.
+.TP
+.I ~/.paklibmigraterc.json
+Optional defaults for command-line flags.
+.TP
+.I ~/.paklibmigrate_rollback_YYYYMMDD_HHMMSS.json
+What a run changed, written before it changes it; the five newest are kept.
+Reverse with
+.BR \-\-undo .
+Mode 0600.
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+When set, disables color under
+.BR "\-\-color auto" .
+.TP
+.B TERM
+.B dumb
+or unset disables color under
+.BR "\-\-color auto" .
+.TP
+.B TMPDIR
+Where the temporary working directory is made. It holds the downloaded files
+and the rehearsal.
+.TP
+.BR PIP_INDEX_URL ", " PIP_EXTRA_INDEX_URL ", " PIP_FIND_LINKS ", " PIP_NO_INDEX
+These and the other index settings of pip are used as they are.
+.SH REQUIREMENTS
+Python 3.10 or later to run PakLibMigrate (standard library only). Source and
+target can be Python 3.8 or later. The source needs no pip. The pip of the
+target is used if it is 23.0 or newer (23.0.1 for an externally managed
+target); otherwise a temporary virtual environment supplies one, with the help
+of
+.B uv
+if the Python of the target cannot make it.
+.PP
+The
+.B \-\-notify
+flag requires
+.B osascript
+(available by default on macOS).
+.SH LIMITATIONS
+Extras are not recorded by pip: requests[socks] is migrated as requests, and
+what the extra brought in is a package of its own. Packages installed by conda
+are replaced by wheels from the index (not tested). Only distributions are
+copied: not files put into site-packages by hand, Jupyter kernels, or data
+downloaded by a package. An import check is not a test suite. The full list is
+in PakLibMigrate.md.
+.SH AUTHOR
+Anirban Bagchi
+.SH SEE ALSO
+.BR pip (1),
+.BR PakMan.py (1),
+.BR brewmaster.py (1)
